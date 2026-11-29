@@ -1,0 +1,68 @@
+# Home Maintenance
+
+A small CMMS (maintenance management system) for the home, the car and the
+garden, in your phone's browser. It installs from the browser (no app store),
+works offline, and keeps all data on your phone.
+
+## Use it
+
+Open the site once with signal, then install it:
+
+- **iPhone:** Safari › Share › Add to Home Screen
+- **Android:** Chrome menu › Install app
+
+Install it rather than bookmarking it. iOS can clear a plain browser tab's
+data after a few weeks without use. Back up from **More › Back up** now and
+then, and before changing phones.
+
+## What it does
+
+| Screen | What's on it |
+|---|---|
+| **Today** | Overdue, due soon (7/14/30 days, set under More), needs a reading, next 2 months, undated jobs |
+| **Jobs** | One-off jobs, with an optional complete-by date and priority. Open and done |
+| **Planned** | Repeating maintenance, grouped by asset, with full history |
+| **Assets** | Assets (Car, Boiler, House…) and meters (odometer, pad thickness…) with readings |
+| **More** | Backup and restore (JSON), theme, due-soon window, example data |
+
+### Planned activities repeat by
+
+- **Interval:** every N days, weeks, months or years.
+- **Dates:** on fixed dates every year, e.g. 15 Apr and 15 Oct.
+- **Meter:** every N units (km, hours, cycles), optionally *or every N months,
+  whichever comes first*. Due date projected from your usage.
+- **Condition:** when a measured value falls below or rises above a limit
+  (brake pads < 3 mm), with a warning margin and a projected date.
+
+Interval and meter plans count the next one either from the **planned date or
+reading** (fixed rhythm; doing it late doesn't push the next one back) or from
+**when it was last done**.
+
+### Completing an activity
+
+Tick ✓ and record the date, the meter reading (if the plan uses one) and your
+observations. Tick *Create a corrective job* to raise a one-off job from what you
+found. It links back to the plan and the completion it came from. Jobs can get
+follow-up jobs the same way.
+
+## How it works
+
+| Part | Where |
+|---|---|
+| App shell | `index.html`, `app.css`, `app.js` |
+| Scheduling rules (no DOM) | `logic.js` |
+| Tests for the rules | `node tests/logic.test.js` |
+| Offline caching | `sw.js` |
+
+Plain JavaScript, no build step and no backend, the same approach as
+Field Photo. Data is one JSON document in `localStorage` (`hm:data`). Every
+record has an `id` (UUID) and `createdAt`/`updatedAt`, so sync can be added
+later without changing the model.
+
+When you change an app file, bump `SHELL_VERSION` in `sw.js` and `APP_VERSION`
+in `app.js` so installed phones pick up the new version.
+
+## Hosting
+
+GitHub Pages from the `main` branch root: Settings › Pages › Deploy from a
+branch › `main` / `(root)`.

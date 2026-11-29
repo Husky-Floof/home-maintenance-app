@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Home Maintenance</title>
+<meta name="description" content="Jobs, planned maintenance and meter readings for your home, car and garden. Works offline.">
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Home Care">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<main id="view" tabindex="-1"></main>
+<nav class="nav" aria-label="Main">
+  <a href="#/" data-nav="today">Today</a>
+  <a href="#/jobs" data-nav="jobs">Jobs</a>
+  <a href="#/plans" data-nav="plans">Planned</a>
+  <a href="#/assets" data-nav="assets">Assets</a>
+  <a href="#/more" data-nav="more">More</a>
+</nav>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script src="logic.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
