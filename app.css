@@ -184,3 +184,12 @@ textarea { font-weight: 400; resize: vertical; min-height: 80px; line-height: 1.
 @media (prefers-reduced-motion: no-preference) {
   .chip, .seg button { transition: background-color .15s, color .15s; }
 }
+
+/* Object tree */
+.crumbs { font-size: 14px; font-weight: 700; color: var(--mut); margin-top: 2px; overflow-wrap: anywhere; }
+.crumbs a { text-decoration: none; }
+.tw { color: var(--mut); font-weight: 400; }
+.hist .pill { vertical-align: 2px; margin-left: 4px; }
+.nudge { margin-top: 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+ol.ghsteps { margin: 6px 0 10px; padding-left: 20px; font-size: 14px; }
+ol.ghsteps li { margin: 5px 0; }

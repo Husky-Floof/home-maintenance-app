@@ -117,4 +117,41 @@ t("jobs: overdue, soon, undated", function () {
   assert.strictEqual(HM.jobStatus({}, "2026-01-02").level, "ok");
 });
 
+t("skip: interval goes to the next planned slot, both bases", function () {
+  var a = { kind: "time", every: 6, unit: "weeks", basis: "schedule", nextDue: "2026-01-01", anchor: "2026-01-01" };
+  HM.skipPlan(a, { date: "2026-01-05" });
+  assert.strictEqual(a.nextDue, "2026-02-12");
+  var b = { kind: "time", every: 6, unit: "weeks", basis: "completion", nextDue: "2026-01-01" };
+  HM.skipPlan(b, { date: "2026-01-05" });
+  assert.strictEqual(b.nextDue, "2026-02-12");      // from the planned date, not the skip date
+  HM.skipPlan(b, { date: "2026-04-01" });             // skipped very late: next slot after today
+  assert.strictEqual(b.nextDue, "2026-05-07");
+});
+
+t("skip: yearly dates and meter", function () {
+  var d = { kind: "dates", dates: ["04-15", "10-15"], nextDue: "2026-04-15" };
+  HM.skipPlan(d, { date: "2026-04-20" });
+  assert.strictEqual(d.nextDue, "2026-10-15");
+  var m = { kind: "meter", every: 10000, basis: "completion", nextAt: 60000, capEvery: 12, capUnit: "months", nextDue: "2026-07-01" };
+  HM.skipPlan(m, { date: "2026-07-02", reading: 60500 });
+  assert.strictEqual(m.nextAt, 70000);
+  assert.strictEqual(m.nextDue, "2027-07-01");
+});
+
+t("skipped entries don't count as done", function () {
+  var c = [{ planId: "p", date: "2026-01-01", outcome: "done" }, { planId: "p", date: "2026-02-01", outcome: "skipped" }];
+  assert.strictEqual(HM.lastCompletion({ id: "p" }, c).date, "2026-01-01");
+});
+
+t("condition: postponed until a recheck date", function () {
+  var m = { id: "m", readings: [{ date: "2026-01-01", value: 2.5 }] };
+  var p = { id: "p", kind: "condition", meterId: "m", direction: "below", limit: 3, postponedUntil: "2026-01-20" };
+  var data = { meters: [m], completions: [] };
+  var s = HM.planStatus(p, data, "2026-01-02", 14);
+  assert.strictEqual(s.level, "ok"); assert.strictEqual(s.date, "2026-01-20"); assert.ok(s.postponed);
+  assert.strictEqual(HM.planStatus(p, data, "2026-01-10", 14).level, "soon");
+  assert.strictEqual(HM.planStatus(p, data, "2026-01-20", 14).level, "overdue");
+  assert.throws(function () { HM.skipPlan(p, { date: "2026-01-02" }); });
+});
+
 console.log("\n" + n + " passed");

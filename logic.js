@@ -114,7 +114,8 @@
   }
 
   function lastCompletion(plan, completions) {
-    var list = (completions || []).filter(function (c) { return c.planId === plan.id; })
+    // Only real completions count: skipped and postponed entries are history, not work done.
+    var list = (completions || []).filter(function (c) { return c.planId === plan.id && (c.outcome || "done") === "done"; })
       .sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : (a.t || 0) - (b.t || 0); });
     return list[list.length - 1] || null;
   }
@@ -151,6 +152,10 @@
     }
 
     if (plan.kind === "condition") {
+      // Postponed: not due again until the recheck date (a new reading lifts it, see the app).
+      if (plan.postponedUntil && plan.postponedUntil > t) {
+        return { level: dateLevel(plan.postponedUntil, t, soonDays), date: plan.postponedUntil, projected: false, postponed: true };
+      }
       var done = lastCompletion(plan, data.completions);
       var since = done ? { date: done.date, t: done.t } : null;  // readings logged after the work
       var c = latest(meter, since);
@@ -226,7 +231,34 @@
     return plan;
   }
 
+  /* Closes the current cycle as not done: the next planned slot becomes due.
+     Schedule-based kinds only (time, dates, meter). Condition plans are postponed instead.
+     at: { date, reading } (reading: the meter's current value, for meter plans). */
+  function skipPlan(plan, at) {
+    var d = at.date;
+    if (plan.kind === "time") {
+      // the next slot counted from the planned date, whichever basis the plan uses
+      var from = plan.nextDue || d;
+      plan.anchor = plan.basis === "completion" ? from : (plan.anchor || from);
+      plan.nextDue = nextOccurrence(plan.anchor, Number(plan.every), plan.unit, maxDate(from, d));
+    } else if (plan.kind === "dates") {
+      plan.nextDue = nextYearlyDate(plan.dates, maxDate(plan.nextDue, d));
+    } else if (plan.kind === "meter") {
+      var every = Number(plan.every), n = Number(plan.nextAt), cur = at.reading;
+      n += every;
+      if (cur != null && cur !== "") while (n <= Number(cur)) n += every;
+      plan.nextAt = n;
+      if (plan.capEvery && plan.nextDue) {
+        plan.nextDue = nextOccurrence(plan.nextDue, Number(plan.capEvery), plan.capUnit, maxDate(plan.nextDue, d));
+      }
+    } else {
+      throw new Error("Condition plans are postponed, not skipped");
+    }
+    return plan;
+  }
+
   return {
+    skipPlan: skipPlan,
     today: today, addDays: addDays, addMonths: addMonths, addInterval: addInterval, daysBetween: daysBetween,
     nextOccurrence: nextOccurrence, nextYearlyDate: nextYearlyDate,
     sortedReadings: sortedReadings, latest: latest, rate: rate,

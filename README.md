@@ -22,8 +22,15 @@ then, and before changing phones.
 | **Today** | Overdue, due soon (7/14/30 days, set under More), needs a reading, next 2 months, undated jobs |
 | **Jobs** | One-off jobs, with an optional complete-by date and priority. Open and done |
 | **Planned** | Repeating maintenance, grouped by asset, with full history |
-| **Assets** | Assets (Car, Boiler, House…) and meters (odometer, pad thickness…) with readings |
-| **More** | Backup and restore (JSON), theme, due-soon window, example data |
+| **Objects** | The object tree (House › Kitchen › Dishwasher, Car › Brakes) and meters with readings |
+| **More** | Backup and restore (file or private GitHub repo), theme, due-soon window, example data |
+
+### Object tree
+
+Every object can sit inside another one (*Part of*), like a technical object
+structure. Jobs, plans and meters attach to any level. An object's page rolls up
+everything inside it, with due counts per branch, and shows a breadcrumb back up
+the tree. Deleting an object moves its contents up one level.
 
 ### Planned activities repeat by
 
@@ -38,12 +45,36 @@ Interval and meter plans count the next one either from the **planned date or
 reading** (fixed rhythm; doing it late doesn't push the next one back) or from
 **when it was last done**.
 
+### Not done: skip or postpone
+
+- **Schedule-based plans** (interval, dates, meter): *Not done…* closes this
+  cycle as skipped, with a reason. The next planned slot becomes due. A
+  corrective job can be raised. Skips are history only and never count as
+  "last done".
+- **Condition plans:** *Postpone…* to a recheck date (+1 week, +2 weeks,
+  +1 month, +3 months or a date you pick). Logging a new reading ends the
+  postponement early.
+
 ### Completing an activity
 
 Tick ✓ and record the date, the meter reading (if the plan uses one) and your
 observations. Tick *Create a corrective job* to raise a one-off job from what you
 found. It links back to the plan and the completion it came from. Jobs can get
 follow-up jobs the same way.
+
+## Backup
+
+- **File:** More › Save backup file writes one JSON file with everything in it.
+  On a phone it opens the share sheet (Files, iCloud, Drive, mail). Restore file
+  loads it back.
+- **GitHub:** More › GitHub backup saves the same JSON into a **private**
+  repository, by default as `backups/home-maintenance.json`, through GitHub's
+  contents API. Every backup is a commit, so the repository history keeps the
+  older versions. Restore from GitHub pulls it back, on this phone or a new one.
+  Setup: make a private repo (not this one, which is public), then a
+  fine-grained personal access token limited to that repo with
+  *Contents: Read and write*. The app refuses public repositories. The token is
+  kept in the phone's storage only and is never written into a backup.
 
 ## How it works
 

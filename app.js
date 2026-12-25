@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "1"; // keep in step with SHELL_VERSION in sw.js
+  var APP_VERSION = "2"; // keep in step with SHELL_VERSION in sw.js
   var KEY = "hm:data";
   var view = document.getElementById("view");
   var HM = window.HM;
@@ -21,6 +21,17 @@
     if (!d || typeof d !== "object") return b;
     Object.keys(b).forEach(function (k) { if (d[k] == null) d[k] = b[k]; });
     d.settings = Object.assign(b.settings, d.settings || {});
+    // Object tree: drop parents that no longer exist, and break any loop.
+    var ids = {};
+    d.assets.forEach(function (a) { ids[a.id] = a; });
+    d.assets.forEach(function (a) {
+      if (a.parentId && !ids[a.parentId]) a.parentId = null;
+      var seen = {}, x = a;
+      while (x && x.parentId) {
+        if (seen[x.id]) { a.parentId = null; break; }
+        seen[x.id] = true; x = ids[x.parentId];
+      }
+    });
     return d;
   }
   function load() {
@@ -114,6 +125,47 @@
   // ---------- lookups ----------
   function meterOf(plan) { return byId("meters", plan.meterId); }
   function assetName(id) { var a = byId("assets", id); return a ? a.name : ""; }
+  // ---- object tree (stored as db.assets, each with an optional parentId) ----
+  function byName(a, b) { return a.name.localeCompare(b.name); }
+  function childrenOf(id) {
+    return db.assets.filter(function (a) { return (a.parentId || null) === (id || null); }).sort(byName);
+  }
+  function ancestors(id) {
+    var out = [], a = byId("assets", id), guard = 0;
+    while (a && a.parentId && guard++ < 50) { a = byId("assets", a.parentId); if (a) out.unshift(a); }
+    return out;
+  }
+  function assetPath(id) {
+    var a = byId("assets", id);
+    return a ? ancestors(id).concat([a]).map(function (x) { return x.name; }).join(" › ") : "";
+  }
+  // The object and everything inside it, as an id set.
+  function subtree(id) {
+    var out = {};
+    if (!id) return out;
+    (function walk(x) { out[x] = true; childrenOf(x).forEach(function (c) { if (!out[c.id]) walk(c.id); }); })(id);
+    return out;
+  }
+  // The whole tree in display order, optionally leaving out one branch (an object can't sit inside itself).
+  function treeList(excludeId) {
+    var out = [], skip = subtree(excludeId);
+    (function walk(pid, depth) {
+      childrenOf(pid).forEach(function (a) {
+        if (skip[a.id]) return;
+        out.push({ asset: a, depth: depth });
+        walk(a.id, depth + 1);
+      });
+    })(null, 0);
+    return out;
+  }
+  // Counts for an object and everything inside it.
+  function rollup(id) {
+    var ids = subtree(id), r = { plans: 0, jobs: 0, overdue: 0, soon: 0 };
+    function tally(level) { if (level === "overdue") r.overdue++; else if (level === "soon") r.soon++; }
+    db.plans.forEach(function (p) { if (ids[p.assetId]) { r.plans++; tally(planStatus(p).level); } });
+    db.jobs.forEach(function (j) { if (ids[j.assetId] && !j.done) { r.jobs++; tally(jobStatus(j).level); } });
+    return r;
+  }
   function planStatus(p) { return HM.planStatus(p, db, today(), soonDays()); }
   function jobStatus(j) { return HM.jobStatus(j, today(), soonDays()); }
   function completionsOf(planId) {
@@ -142,6 +194,7 @@
     if (st.level === "paused") return "Paused";
     if (st.level === "done") return "Done " + fmtDate(st.date);
     if (st.level === "unknown") return st.reason || "No date";
+    if (st.postponed) return "Recheck " + rel(st.date).replace(/^(In|Today|Tomorrow)/, function (w) { return w.toLowerCase(); });
     if (st.reason && st.date && st.date < today()) return "Check now";
     if (st.level === "overdue") {
       if (st.projected === false && st.remaining != null) return "Due now";
@@ -226,6 +279,9 @@
         m ? field(readingLabel, reading, readingHint) : null,
         field("Observations", notes),
         fu.nodes,
+        el("button", { type: "button", class: "btn ghost small", style: "justify-self:start",
+          text: plan.kind === "condition" ? "Not now? Postpone…" : "Couldn't do it? Close as not done…",
+          onclick: function () { close(); notDoneSheet(plan, after); } }),
         el("div", { class: "actions" },
           el("button", { type: "button", class: "btn ghost", text: "Cancel", onclick: close }),
           el("button", { type: "button", class: "btn", text: "Save", onclick: function () {
@@ -241,6 +297,7 @@
               m.readings.push({ id: uid(), date: date.value, value: r, t: c.t, note: "When done: " + plan.title });
             }
             HM.advancePlan(plan, { date: date.value, reading: r });
+            delete plan.postponedUntil;
             stamp(plan);
             if (f) {
               var j = stamp({ id: uid(), title: f.title, notes: c.notes, due: f.due, priority: f.priority, assetId: plan.assetId,
@@ -252,6 +309,89 @@
             save(); close();
             var st = planStatus(plan);
             toast(f ? "Saved, with a corrective job" : st.date ? "Saved. Next: " + fmtDate(st.date) : "Saved");
+            (after || route)();
+          } }))));
+    });
+  }
+
+  // Next due, as text, for a plan that was just moved on.
+  function nextText(plan) {
+    var m = meterOf(plan);
+    if (plan.kind === "meter") return withUnit(plan.nextAt, m && m.unit) + (plan.capEvery && plan.nextDue ? " or " + fmtDate(plan.nextDue, true) : "");
+    return plan.nextDue ? fmtDate(plan.nextDue, true) : "–";
+  }
+
+  // Close this cycle as not done. Schedule-based plans skip to the next planned
+  // slot; condition plans are postponed to a recheck date instead.
+  function notDoneSheet(plan, after) {
+    if (plan.kind === "condition") { postponeSheet(plan, after); return; }
+    var m = meterOf(plan);
+    sheet("Not done: " + plan.title, function (box, close) {
+      var date = el("input", { type: "date", value: today() });
+      var reason = el("textarea", { rows: 3, placeholder: "Why: away, part not available, not needed this time…" });
+      var preview = el("div", { class: "card", style: "font-weight:700" });
+      function cur() { var c = m ? HM.latest(m) : null; return c ? Number(c.value) : null; }
+      function upd() {
+        var copy = JSON.parse(JSON.stringify(plan));
+        HM.skipPlan(copy, { date: date.value || today(), reading: cur() });
+        preview.textContent = "Next due: " + nextText(copy);
+      }
+      date.addEventListener("change", upd); upd();
+      var fu = followUpFields();
+      add(box, el("div", { class: "form" },
+        el("p", { class: "muted", style: "margin:0", text: "Skips this one. It stays in the history as not done, and the next planned one becomes due." }),
+        preview,
+        field("Closed on", date),
+        field("Reason", reason),
+        fu.nodes,
+        el("div", { class: "actions" },
+          el("button", { type: "button", class: "btn ghost", text: "Cancel", onclick: close }),
+          el("button", { type: "button", class: "btn", text: "Close as not done", onclick: function () {
+            var f = fu.wanted() ? fu.read() : null;
+            if (f && !f.title) { toast("Say what the corrective job is"); fu.focusTitle(); return; }
+            var d = date.value || today();
+            var c = { id: uid(), planId: plan.id, date: d, outcome: "skipped", notes: reason.value.trim(), t: Date.now() };
+            HM.skipPlan(plan, { date: d, reading: cur() });
+            stamp(plan);
+            if (f) {
+              var j = stamp({ id: uid(), title: f.title, notes: c.notes, due: f.due, priority: f.priority, assetId: plan.assetId,
+                done: false, fromPlanId: plan.id, fromCompletionId: c.id });
+              db.jobs.push(j); c.correctiveJobId = j.id;
+            }
+            db.completions.push(stamp(c));
+            save(); close();
+            toast("Skipped. Next due " + nextText(plan));
+            (after || route)();
+          } }))));
+    });
+  }
+
+  function postponeSheet(plan, after) {
+    sheet("Postpone: " + plan.title, function (box, close) {
+      var date = el("input", { type: "date", value: HM.addDays(today(), 14) });
+      var reason = el("textarea", { rows: 3, placeholder: "Why: parts on order, booked in at the garage…" });
+      var chips = el("div", { class: "chips" });
+      [["+1 week", 7, 0], ["+2 weeks", 14, 0], ["+1 month", 0, 1], ["+3 months", 0, 3]].forEach(function (o) {
+        chips.appendChild(el("button", { type: "button", class: o[1] === 14 ? "chip on" : "chip", text: o[0], onclick: function (e) {
+          date.value = o[2] ? HM.addMonths(today(), o[2]) : HM.addDays(today(), o[1]);
+          chips.querySelectorAll(".chip").forEach(function (c) { c.classList.remove("on"); });
+          e.currentTarget.classList.add("on");
+        } }));
+      });
+      date.addEventListener("change", function () { chips.querySelectorAll(".chip").forEach(function (c) { c.classList.remove("on"); }); });
+      add(box, el("div", { class: "form" },
+        el("p", { class: "muted", style: "margin:0", text: "It won't show as due until the recheck date. Logging a new reading ends the postponement early." }),
+        field("Recheck on", el("div", {}, chips, el("div", { style: "margin-top:8px" }, date))),
+        field("Reason", reason),
+        el("div", { class: "actions" },
+          el("button", { type: "button", class: "btn ghost", text: "Cancel", onclick: close }),
+          el("button", { type: "button", class: "btn", text: "Postpone", onclick: function () {
+            if (!date.value || date.value <= today()) { toast("Pick a date after today"); return; }
+            plan.postponedUntil = date.value; stamp(plan);
+            db.completions.push(stamp({ id: uid(), planId: plan.id, date: today(), outcome: "postponed", until: date.value,
+              notes: reason.value.trim(), t: Date.now() }));
+            save(); close();
+            toast("Postponed to " + fmtDate(date.value));
             (after || route)();
           } }))));
     });
@@ -313,6 +453,8 @@
             if (m.kind !== "measure" && c && v < Number(c.value) && date.value >= c.date &&
                 !confirm("That is lower than the last reading (" + withUnit(c.value, m.unit) + "). Save anyway?")) return;
             m.readings.push({ id: uid(), date: date.value || today(), value: v, t: Date.now() });
+            // A fresh measurement re-evaluates condition plans: end their postponement.
+            db.plans.forEach(function (p) { if (p.meterId === m.id && p.postponedUntil) { delete p.postponedUntil; stamp(p); } });
             stamp(m); save(); close();
             var due = db.plans.filter(function (p) { return p.meterId === m.id && /overdue|soon/.test(planStatus(p).level); });
             toast(due.length ? "Saved. " + due.length + " plan" + (due.length > 1 ? "s" : "") + " now due" : "Saved");
@@ -332,7 +474,7 @@
     job: ["Job", "A one-off task, with or without a date", function () { go("#/new/job"); }],
     plan: ["Planned activity", "Repeats by time, dates, meter or condition", function () { go("#/new/plan"); }],
     reading: ["Meter reading", "km, hours, wear measurement…", function () { readingSheet(null); }],
-    asset: ["Asset", "Car, boiler, house, garden…", function () { go("#/new/asset"); }],
+    asset: ["Object", "House, room, car, boiler… can sit inside another object", function () { go("#/new/asset"); }],
     meter: ["Meter", "Something you measure: odometer, pad thickness…", function () { go("#/new/meter"); }]
   };
   var fab = el("button", { type: "button", class: "fab", text: "+ Add", hidden: true });
@@ -406,6 +548,7 @@
         el("a", { href: "#/", class: "is-overdue", onclick: scrollTo("sec-over") }, el("b", { text: String(over.length) }), el("span", { text: "Overdue" })),
         el("a", { href: "#/", class: "is-soon", onclick: scrollTo("sec-soon") }, el("b", { text: String(soon.length) }), el("span", { text: "Due soon" })),
         el("a", { href: "#/jobs" }, el("b", { text: String(openJobs) }), el("span", { text: "Open jobs" }))),
+      backupNudge(),
       !over.length && !soon.length ? el("div", { class: "card", style: "margin-top:12px" },
         el("b", { text: "All caught up." }), " Nothing is due in the next " + soonDays() + " days.") : null,
       el("div", { id: "sec-over" }, section("Overdue", over.map(rowFor), over.length)),
@@ -414,6 +557,20 @@
       section("Next 2 months", next.map(rowFor)),
       section("Jobs without a date", undated.map(rowFor)));
   }
+  // Reminder on Today when the data hasn't been backed up for a month.
+  function backupNudge() {
+    var lb = db.settings.lastBackup, age = lb ? HM.daysBetween(lb.slice(0, 10), today()) : null;
+    if (age != null && age <= 30) return null;
+    if (age == null) {
+      var first = db.plans.concat(db.jobs).map(function (x) { return (x.createdAt || "").slice(0, 10); }).filter(Boolean).sort()[0];
+      if (!first || HM.daysBetween(first, today()) < 7) return null; // give new users a week
+    }
+    return el("div", { class: "card nudge" },
+      el("span", {}, el("b", { text: lb ? "Last backup " + age + " days ago." : "Not backed up yet." }), " Your data is only on this phone."),
+      el("button", { type: "button", class: "btn small", text: ghReady() ? "Back up to GitHub" : "Back up",
+        onclick: function () { if (ghReady()) pushGitHub(); else exportBackup(); } }));
+  }
+
   function scrollTo(id) {
     return function (e) { e.preventDefault(); var n = document.getElementById(id); if (n && n.firstChild) n.scrollIntoView({ behavior: "smooth" }); };
   }
@@ -458,10 +615,10 @@
     var groups = {};
     db.plans.forEach(function (p) { (groups[p.assetId || ""] = groups[p.assetId || ""] || []).push({ item: p, st: planStatus(p) }); });
     var keys = Object.keys(groups).sort(function (a, b) {
-      if (!a) return 1; if (!b) return -1; return assetName(a).localeCompare(assetName(b));
+      if (!a) return 1; if (!b) return -1; return assetPath(a).localeCompare(assetPath(b));
     });
     mount(header("Planned"), keys.map(function (k) {
-      return section(k ? assetName(k) : "No asset", groups[k].sort(sortByStatus).map(function (a) { return planRow(a.item, false); }), groups[k].length);
+      return section(k ? assetPath(k) : "No object", groups[k].sort(sortByStatus).map(function (a) { return planRow(a.item, false); }), groups[k].length);
     }));
   }
 
@@ -469,7 +626,7 @@
     var p = byId("plans", id);
     if (!p) return notFound();
     setFab(null);
-    var st = planStatus(p), m = meterOf(p), hist = completionsOf(p.id), last = hist[0];
+    var st = planStatus(p), m = meterOf(p), hist = completionsOf(p.id), last = HM.lastCompletion(p, db.completions);
     // Condition plans restart at each completion (new pads), so only later readings count.
     var since = p.kind === "condition" && last ? { date: last.date, t: last.t } : null;
     var cur = m ? HM.latest(m, since) || HM.latest(m) : null, r = m ? HM.rate(m, since) : null;
@@ -485,6 +642,7 @@
       fact("Limit", (p.direction === "above" ? "Above " : "Below ") + withUnit(p.limit, m && m.unit));
       if (st.remaining != null) fact(st.remaining > 0 ? "Margin left" : "Past limit by", withUnit(Math.abs(st.remaining), m.unit));
     }
+    if (p.postponedUntil && p.postponedUntil > today()) fact("Postponed until", fmtDate(p.postponedUntil, true));
     if (st.projected && st.date) fact("Projected", "~ " + fmtDate(st.date, true));
     if (cur) fact("Latest reading", withUnit(cur.value, m.unit) + " · " + fmtDate(cur.date));
     if (r != null && m) fact("Usage", rateText(r, m.unit));
@@ -492,7 +650,7 @@
     if (p.kind === "time" || p.kind === "meter") fact("Repeats from", p.basis === "completion" ? "Last completion" : "Planned " + (p.kind === "meter" ? "reading" : "date"));
     mount(
       header("", "#/plans"),
-      el("div", { class: "muted", text: assetName(p.assetId) }),
+      crumbs(p.assetId, true),
       el("h2", { text: p.title }),
       el("p", {}, pill(st, p), " ", el("span", { class: "muted", text: triggerText(p) })),
       st.reason && st.level !== "unknown" ? el("p", { class: "muted", text: st.reason }) : null,
@@ -500,19 +658,25 @@
       p.notes ? [el("div", { class: "lab", text: "Instructions" }), el("div", { class: "notes", text: p.notes })] : null,
       el("div", { class: "actions" },
         p.paused ? null : el("button", { type: "button", class: "btn", text: "✓ Mark done", onclick: function () { completePlanSheet(p); } }),
+        p.paused ? null : el("button", { type: "button", class: "btn ghost", text: p.kind === "condition" ? "Postpone…" : "Not done…",
+          onclick: function () { notDoneSheet(p); } }),
         m ? el("button", { type: "button", class: "btn ghost", text: "Log reading", onclick: function () { readingSheet(m); } }) : null,
         el("a", { class: "btn ghost", href: "#/edit/plan/" + p.id, text: "Edit" })),
       el("div", { class: "lab" }, "History", el("span", { class: "count", text: String(hist.length) })),
       hist.length ? hist.map(function (c) {
         var cj = byId("jobs", c.correctiveJobId);
         return el("div", { class: "hist" },
-          el("b", { text: fmtDate(c.date, true) }),
+          el("b", { text: fmtDate(c.date, true) + " " },
+            c.outcome === "skipped" ? el("span", { class: "pill unknown", text: "Not done" }) :
+            c.outcome === "postponed" ? el("span", { class: "pill soon", text: "Postponed to " + fmtDate(c.until) }) :
+            el("span", { class: "pill ok", text: "Done" })),
           c.reading != null && m ? el("span", { class: "muted", text: "Reading: " + withUnit(c.reading, m.unit) }) : null,
           c.notes ? el("div", { class: "notes", text: c.notes }) : null,
           cj ? el("a", { class: "link-corr", href: "#/job/" + cj.id, text: "→ Corrective: " + cj.title + (cj.done ? " (done)" : "") }) : null,
           el("button", { type: "button", class: "btn small ghost", style: "margin-top:6px", text: "Remove",
             onclick: function () {
               if (!confirm("Remove this entry from the history? The next due date isn't changed; edit the plan to adjust it.")) return;
+              if (c.outcome === "postponed" && p.postponedUntil === c.until) delete p.postponedUntil;
               remove("completions", c.id); save(); route();
             } }));
       }) : el("p", { class: "muted", text: "Not done yet. When you mark it done, the date, reading and your observations are kept here." }));
@@ -532,7 +696,7 @@
     var facts = [];
     function fact(k, v) { if (v) facts.push(el("div", {}, k, el("b", { text: v }))); }
     fact("Complete by", j.due ? fmtDate(j.due, true) : "No date");
-    fact("Asset", assetName(j.assetId));
+    fact("Object", assetPath(j.assetId));
     fact("Priority", j.priority === "high" ? "High" : "Normal");
     fact("Added", fmtDate((j.createdAt || "").slice(0, 10), true));
     if (j.done) fact("Done", fmtDate(j.doneAt, true));
@@ -555,26 +719,40 @@
   }
 
   // ---------- Assets & meters ----------
+  // Breadcrumb: House › Kitchen (each a link). self: include the object itself.
+  function crumbs(id, self) {
+    var a = byId("assets", id);
+    if (!a) return null;
+    var trail = ancestors(id).concat(self ? [a] : []);
+    if (!trail.length) return null;
+    var out = el("div", { class: "crumbs" });
+    trail.forEach(function (x, i) {
+      if (i) out.appendChild(document.createTextNode(" › "));
+      out.appendChild(el("a", { href: "#/asset/" + x.id, text: x.name }));
+    });
+    return out;
+  }
+  function objectRow(a, depth) {
+    var c = rollup(a.id), kids = childrenOf(a.id).length;
+    var sub = [kids ? kids + " inside" : null, c.plans + " planned", c.jobs + " open jobs"].filter(Boolean).join(" · ");
+    return el("div", { class: "row", style: depth ? "padding-left:" + (depth * 18) + "px" : null },
+      el("a", { href: "#/asset/" + a.id }, el("b", {}, depth ? el("span", { class: "tw", text: "└ " }) : null, a.name),
+        el("span", { class: "muted", text: sub })),
+      c.overdue ? el("span", { class: "pill overdue", text: c.overdue + " overdue" })
+        : c.soon ? el("span", { class: "pill soon", text: c.soon + " due" }) : null);
+  }
   function renderAssets() {
     setFab(function () { addMenu([ADD.asset, ADD.meter, ADD.reading]); });
-    var rows = db.assets.slice().sort(function (a, b) { return a.name.localeCompare(b.name); }).map(function (a) {
-      var plans = db.plans.filter(function (p) { return p.assetId === a.id; });
-      var jobs = db.jobs.filter(function (j) { return j.assetId === a.id && !j.done; });
-      var due = plans.filter(function (p) { return /overdue|soon/.test(planStatus(p).level); }).length +
-        jobs.filter(function (j) { return /overdue|soon/.test(jobStatus(j).level); }).length;
-      return el("div", { class: "row" },
-        el("a", { href: "#/asset/" + a.id }, el("b", { text: a.name }),
-          el("span", { class: "muted", text: plans.length + " planned · " + jobs.length + " open jobs" })),
-        due ? el("span", { class: "pill soon", text: due + " due" }) : null);
-    });
-    mount(header("Assets"),
-      section("Assets", rows, rows.length) ||
-        empty("No assets yet", "Group your jobs, plans and meters by what they belong to: House, Car, Boiler, Garden…",
-          el("a", { class: "btn", href: "#/new/asset", text: "Add an asset" })),
+    var rows = treeList().map(function (n) { return objectRow(n.asset, n.depth); });
+    mount(header("Objects"),
+      section("Objects", rows, rows.length) ||
+        empty("No objects yet", "Build your home as a tree, like House › Kitchen › Dishwasher or Car › Brakes. Jobs, plans and meters attach at any level, and each object shows everything inside it.",
+          el("a", { class: "btn", href: "#/new/asset", text: "Add an object" })),
       section("Meters", db.meters.map(meterRow), db.meters.length) ||
         el("div", { style: "margin-top:12px" }, empty("No meters yet", "A meter is anything you read or measure: car km, engine hours, brake pad thickness, tyre tread.",
           el("a", { class: "btn ghost", href: "#/new/meter", text: "Add a meter" }))));
   }
+
   function meterRow(m) {
     var c = HM.latest(m);
     return el("div", { class: "row" },
@@ -588,23 +766,32 @@
     if (!a) return notFound();
     setFab(function () {
       addMenu([
+        ["Object inside " + a.name, "A room, part or component of " + a.name, function () { go("#/new/asset?parent=" + a.id); }],
         ["Job", "One-off task for " + a.name, function () { go("#/new/job?asset=" + a.id); }],
         ["Planned activity", "Repeating maintenance for " + a.name, function () { go("#/new/plan?asset=" + a.id); }],
         ["Meter", "Something on " + a.name + " you read or measure", function () { go("#/new/meter?asset=" + a.id); }]]);
     });
-    var plans = db.plans.filter(function (p) { return p.assetId === a.id; }).map(function (p) { return { item: p, st: planStatus(p) }; }).sort(sortByStatus);
-    var jobs = db.jobs.filter(function (j) { return j.assetId === a.id && !j.done; }).map(function (j) { return { item: j, st: jobStatus(j) }; }).sort(sortByStatus);
-    var done = db.jobs.filter(function (j) { return j.assetId === a.id && j.done; }).length;
-    var meters = db.meters.filter(function (m) { return m.assetId === a.id; });
-    mount(header("", "#/assets"),
+    var ids = subtree(a.id);
+    function inside(x) { return !!ids[x.assetId]; }
+    var plans = db.plans.filter(inside).map(function (p) { return { item: p, st: planStatus(p) }; }).sort(sortByStatus);
+    var jobs = db.jobs.filter(function (j) { return inside(j) && !j.done; }).map(function (j) { return { item: j, st: jobStatus(j) }; }).sort(sortByStatus);
+    var done = db.jobs.filter(function (j) { return inside(j) && j.done; }).length;
+    var meters = db.meters.filter(inside);
+    var kids = childrenOf(a.id);
+    var nothing = !plans.length && !jobs.length && !meters.length && !kids.length;
+    mount(header("", a.parentId ? "#/asset/" + a.parentId : "#/assets"),
+      crumbs(a.id, false),
       el("h2", { text: a.name }),
       a.notes ? el("div", { class: "notes muted", text: a.notes }) : null,
+      section("Inside " + a.name, kids.map(function (k) { return objectRow(k, 0); }), kids.length),
       section("Meters", meters.map(meterRow)),
-      section("Planned", plans.map(function (x) { return planRow(x.item, false); })),
-      section("Open jobs", jobs.map(function (x) { return jobRow(x.item, false); })),
-      !plans.length && !jobs.length && !meters.length ? el("p", { class: "muted", text: "Nothing here yet. Use + Add to add jobs, plans or meters for " + a.name + "." }) : null,
+      // items on objects further down show which object they belong to
+      section("Planned", plans.map(function (x) { return planRow(x.item, x.item.assetId !== a.id); }), plans.length),
+      section("Open jobs", jobs.map(function (x) { return jobRow(x.item, x.item.assetId !== a.id); }), jobs.length),
+      kids.length && (plans.length || jobs.length) ? el("p", { class: "muted", text: "Includes everything inside " + a.name + "." }) : null,
+      nothing ? el("p", { class: "muted", text: "Nothing here yet. Use + Add to put objects, jobs, plans or meters in " + a.name + "." }) : null,
       done ? el("p", { class: "muted", text: done + " completed job" + (done > 1 ? "s" : "") + " (see Jobs › Done)" }) : null,
-      el("div", { class: "actions" }, el("a", { class: "btn ghost", href: "#/edit/asset/" + a.id, text: "Edit asset" })));
+      el("div", { class: "actions" }, el("a", { class: "btn ghost", href: "#/edit/asset/" + a.id, text: "Edit object" })));
   }
 
   function renderMeter(id) {
@@ -615,7 +802,7 @@
     var readings = HM.sortedReadings(m).reverse();
     var plans = db.plans.filter(function (p) { return p.meterId === m.id; });
     mount(header("", "#/assets"),
-      el("div", { class: "muted", text: assetName(m.assetId) }),
+      crumbs(m.assetId, true),
       el("h2", { text: m.name }),
       el("div", { class: "card" },
         el("div", { class: "big", text: c ? withUnit(c.value, m.unit) : "–" }),
@@ -635,23 +822,32 @@
   }
 
   // ---------- forms ----------
-  function assetPicker(selected) {
+  // Object dropdown, indented as a tree. opts: label, none, exclude (id whose branch is left out), noNew.
+  function assetPicker(selected, opts) {
+    opts = opts || {};
+    var tree = treeList(opts.exclude);
     var sel = el("select", {},
-      el("option", { value: "", text: "None" }),
-      db.assets.slice().sort(function (a, b) { return a.name.localeCompare(b.name); }).map(function (a) { return el("option", { value: a.id, text: a.name }); }),
-      el("option", { value: "__new", text: "+ New asset…" }));
-    sel.value = selected || "";
-    var name = el("input", { type: "text", placeholder: "New asset name, e.g. Car", maxlength: 60, hidden: true });
-    sel.addEventListener("change", function () { name.hidden = sel.value !== "__new"; if (!name.hidden) name.focus(); });
+      el("option", { value: "", text: opts.none || "None" }),
+      tree.map(function (n) {
+        return el("option", { value: n.asset.id, text: new Array(n.depth + 1).join("\u00a0\u00a0\u00a0") + (n.depth ? "└ " : "") + n.asset.name });
+      }),
+      opts.noNew ? null : el("option", { value: "__new", text: "+ New object…" }));
+    sel.value = tree.some(function (n) { return n.asset.id === selected; }) ? selected : "";
+    var name = el("input", { type: "text", placeholder: "New object name, e.g. Kitchen", maxlength: 60 });
+    var under = el("select", {}, el("option", { value: "", text: "Top level" }),
+      tree.map(function (n) { return el("option", { value: n.asset.id, text: "Inside " + assetPath(n.asset.id) }); }));
+    var extra = el("div", { class: "inline", style: "margin-top:6px", hidden: true }, name, under);
+    sel.addEventListener("change", function () { extra.hidden = sel.value !== "__new"; if (!extra.hidden) name.focus(); });
     return {
-      node: field("Asset", el("div", {}, sel, el("div", { style: "margin-top:6px" }, name))),
+      node: field(opts.label || "Object", el("div", {}, sel, extra)),
       value: function () {
         if (sel.value !== "__new") return sel.value || null;
         var n = name.value.trim(); if (!n) return null;
-        var a = stamp({ id: uid(), name: n, notes: "" }); db.assets.push(a); return a.id;
+        var a = stamp({ id: uid(), name: n, notes: "", parentId: under.value || null }); db.assets.push(a); return a.id;
       }
     };
   }
+
   function formActions(onSave, onDelete) {
     return el("div", { class: "actions" },
       onDelete ? el("button", { type: "button", class: "btn danger", text: "Delete", onclick: onDelete }) : null,
@@ -950,27 +1146,32 @@
         })));
   }
 
-  function renderAssetForm(id) {
+  function renderAssetForm(id, q) {
     var a = id ? byId("assets", id) : null;
     if (id && !a) return notFound();
     setFab(null);
     var isNew = !a;
-    a = a || {};
-    var name = el("input", { type: "text", value: a.name || "", maxlength: 60, placeholder: "e.g. Car, Boiler, Garden" });
+    a = a || { parentId: (q && q.parent) || null };
+    var name = el("input", { type: "text", value: a.name || "", maxlength: 60, placeholder: "e.g. Kitchen, Boiler, Front brakes" });
+    var parent = assetPicker(a.parentId, { label: "Part of", none: "Nothing (top level)", exclude: a.id, noNew: true });
     var notes = el("textarea", { rows: 4, value: a.notes || "", placeholder: "Model, serial number, where it is, warranty…" });
-    mount(header("", isNew ? "#/assets" : "#/asset/" + a.id),
-      el("h2", { text: isNew ? "New asset" : "Edit asset" }),
+    mount(header("", isNew ? (a.parentId ? "#/asset/" + a.parentId : "#/assets") : "#/asset/" + a.id),
+      el("h2", { text: isNew ? "New object" : "Edit object" }),
       form(function () {
-        if (!name.value.trim()) { toast("Give the asset a name"); name.focus(); return; }
-        a.name = name.value.trim(); a.notes = notes.value.trim();
+        if (!name.value.trim()) { toast("Give the object a name"); name.focus(); return; }
+        a.name = name.value.trim(); a.notes = notes.value.trim(); a.parentId = parent.value();
         if (isNew) { a.id = uid(); db.assets.push(a); }
         stamp(a); save(); toast("Saved"); go("#/asset/" + a.id, true);
       },
-        field("Name", name), field("Details", notes),
+        field("Name", name),
+        el("div", {}, parent.node, el("div", { class: "hint", text: "Pick the object this sits in or belongs to, e.g. Dishwasher is part of Kitchen." })),
+        field("Details", notes),
         formActions(null, isNew ? null : function () {
-          if (!confirm("Delete " + a.name + "? Its jobs, plans and meters are kept, without an asset.")) return;
-          ["jobs", "plans", "meters"].forEach(function (k) { db[k].forEach(function (x) { if (x.assetId === a.id) x.assetId = null; }); });
-          remove("assets", a.id); save(); toast("Deleted"); go("#/assets", true);
+          var up = a.parentId || null, where = up ? assetName(up) : "the top level";
+          if (!confirm("Delete " + a.name + "? Everything inside it (objects, jobs, plans, meters) moves up to " + where + ".")) return;
+          db.assets.forEach(function (x) { if (x.parentId === a.id) { x.parentId = up; stamp(x); } });
+          ["jobs", "plans", "meters"].forEach(function (k) { db[k].forEach(function (x) { if (x.assetId === a.id) x.assetId = up; }); });
+          remove("assets", a.id); save(); toast("Deleted"); go(up ? "#/asset/" + up : "#/assets", true);
         })));
   }
 
@@ -984,10 +1185,12 @@
     if (meta) meta.setAttribute("content", dark ? "#121418" : "#ffffff");
   }
 
+  function backupPayload() {
+    return JSON.stringify({ app: "home-maintenance", schema: db.schema, exportedAt: new Date().toISOString(), data: db }, null, 1);
+  }
   function exportBackup() {
-    var stampDate = today();
-    var payload = JSON.stringify({ app: "home-maintenance", schema: db.schema, exportedAt: new Date().toISOString(), data: db }, null, 1);
-    var name = "home-maintenance-" + stampDate + ".json";
+    var payload = backupPayload();
+    var name = "home-maintenance-" + today() + ".json";
     function done() { db.settings.lastBackup = new Date().toISOString(); save(); route(); }
     var file;
     try { file = new File([payload], name, { type: "application/json" }); } catch (e) { file = null; }
@@ -1004,18 +1207,162 @@
       done();
     }
   }
+
+  // Replaces the data on this phone with a backup. Keeps this phone's theme and GitHub connection.
+  function applyBackup(j, source) {
+    var d = j && j.data ? j.data : j;
+    if (!d || !Array.isArray(d.plans) || !Array.isArray(d.jobs)) throw new Error("This isn't a Home Maintenance backup.");
+    var when = j.exportedAt ? " from " + fmtDate(j.exportedAt.slice(0, 10), true) : "";
+    var counts = (d.assets || []).length + " objects, " + d.plans.length + " planned, " + d.jobs.length + " jobs, " + (d.meters || []).length + " meters";
+    if (!confirm("Replace everything on this phone with the " + source + " backup" + when + " (" + counts + ")?")) return false;
+    var keep = { theme: db.settings.theme, github: db.settings.github };
+    db = normalise(d);
+    db.settings.theme = keep.theme; db.settings.github = keep.github;
+    save(); applyTheme(); toast("Restored"); go("#/", true);
+    return true;
+  }
   function importBackup(fileInput) {
     var f = fileInput.files && fileInput.files[0];
     if (!f) return;
-    f.text().then(function (txt) {
-      var j = JSON.parse(txt), d = j && j.data ? j.data : j;
-      if (!d || !Array.isArray(d.plans) || !Array.isArray(d.jobs)) throw new Error("This isn't a Home Maintenance backup.");
-      var counts = d.plans.length + " planned, " + d.jobs.length + " jobs, " + (d.meters || []).length + " meters";
-      if (!confirm("Replace everything on this phone with the backup (" + counts + ")?")) return;
-      var keepTheme = db.settings.theme;
-      db = normalise(d); db.settings.theme = db.settings.theme || keepTheme;
-      save(); applyTheme(); toast("Restored"); go("#/", true); route();
-    }).catch(function (e) { alert("Couldn't restore: " + e.message); }).then(function () { fileInput.value = ""; });
+    f.text().then(function (txt) { applyBackup(JSON.parse(txt), "file"); })
+      .catch(function (e) { alert("Couldn't restore: " + e.message); })
+      .then(function () { fileInput.value = ""; });
+  }
+
+  // ---------- GitHub backup ----------
+  // Saves the backup as one JSON file in a PRIVATE repository, through GitHub's
+  // contents API. Each backup is a commit, so the repo history keeps every
+  // earlier version. The token stays in this phone's storage only: it is never
+  // part of a backup.
+  var GH_TOKEN = "hm:ghToken";
+  function ghToken() { try { return localStorage.getItem(GH_TOKEN) || ""; } catch (e) { return ""; } }
+  function setGhToken(t) { try { if (t) localStorage.setItem(GH_TOKEN, t); else localStorage.removeItem(GH_TOKEN); } catch (e) { /* private mode */ } }
+  function ghCfg() { return db.settings.github || null; }
+  function ghReady() { var c = ghCfg(); return !!(c && c.repo && ghToken()); }
+  function ghFetch(path, opts, token) {
+    opts = opts || {};
+    var headers = { Authorization: "Bearer " + (token || ghToken()), Accept: opts.accept || "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+    if (opts.body) headers["Content-Type"] = "application/json";
+    return fetch("https://api.github.com" + path, { method: opts.method || "GET", headers: headers, cache: "no-store",
+      body: opts.body ? JSON.stringify(opts.body) : undefined })
+      .catch(function () { throw new Error("Couldn't reach GitHub. Check your connection."); });
+  }
+  function ghFail(res, what) {
+    return res.text().then(function (t) {
+      var msg = ""; try { msg = JSON.parse(t).message || ""; } catch (e) { /* not JSON */ }
+      var hint = {
+        401: "GitHub rejected the token. It may have expired: make a new one and connect again.",
+        403: "The token isn't allowed to do this. It needs Contents: Read and write on this repository.",
+        404: "Repository, branch or file not found, or the token can't see this repository."
+      }[res.status];
+      throw new Error(hint || what + " failed (" + res.status + (msg ? ": " + msg : "") + ")");
+    });
+  }
+  function ghRepoPath(repo) { return "/repos/" + repo.split("/").map(encodeURIComponent).join("/"); }
+  function ghFileUrl(c) { return ghRepoPath(c.repo) + "/contents/" + c.path.split("/").map(encodeURIComponent).join("/"); }
+  function b64(str) {
+    var bytes = new TextEncoder().encode(str), bin = "";
+    for (var i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  var ghBusy = false;
+  function pushGitHub() {
+    var c = ghCfg(), url = ghFileUrl(c);
+    if (ghBusy) return; ghBusy = true;
+    toast("Backing up to GitHub…");
+    var empty = false;
+    return ghFetch(url + "?ref=" + encodeURIComponent(c.branch)).then(function (res) {
+      if (res.status === 404) return res.json().catch(function () { return {}; }).then(function (j) { empty = /empty/i.test(j.message || ""); return null; });
+      if (!res.ok) return ghFail(res, "Reading the last backup");
+      return res.json();
+    }).then(function (existing) {
+      var body = { message: "Backup " + new Date().toISOString().slice(0, 16).replace("T", " "), content: b64(backupPayload()) };
+      if (!empty) body.branch = c.branch;            // an empty repo has no branch yet: GitHub makes the default one
+      if (existing && existing.sha) body.sha = existing.sha;
+      return ghFetch(url, { method: "PUT", body: body });
+    }).then(function (res) {
+      if (!res.ok) return ghFail(res, "Saving the backup");
+      var now = new Date().toISOString();
+      db.settings.lastBackup = now; c.lastPush = now; save();
+      toast("Backed up to GitHub"); route();
+    }).catch(function (e) { alert("GitHub backup failed. " + e.message); })
+      .then(function () { ghBusy = false; });
+  }
+  function pullGitHub() {
+    var c = ghCfg();
+    toast("Fetching backup from GitHub…");
+    ghFetch(ghFileUrl(c) + "?ref=" + encodeURIComponent(c.branch), { accept: "application/vnd.github.raw+json" }).then(function (res) {
+      if (res.status === 404) throw new Error("There's no backup in " + c.repo + " yet.");
+      if (!res.ok) return ghFail(res, "Reading the backup");
+      return res.text();
+    }).then(function (txt) { if (txt != null) applyBackup(JSON.parse(txt), "GitHub"); })
+      .catch(function (e) { alert("Couldn't restore from GitHub. " + e.message); });
+  }
+  // Checks the token can see the repo, and refuses a public repo.
+  function ghConnect(repo, path, token) {
+    return ghFetch(ghRepoPath(repo), {}, token).then(function (res) {
+      if (!res.ok) return ghFail(res, "Connecting");
+      return res.json();
+    }).then(function (r) {
+      if (!r.private) throw new Error(repo + " is public, so anyone could read your backup. Use a private repository.");
+      return r;
+    });
+  }
+
+  var ghEditing = false;
+  function githubCard() {
+    var c = ghCfg();
+    if (ghReady() && !ghEditing) {
+      return el("div", { class: "card" },
+        el("p", { style: "margin-top:0" }, el("b", { text: "Connected to " + c.repo }),
+          el("span", { class: "muted", text: " · " + c.path + " on " + c.branch })),
+        el("p", { class: "muted", text: c.lastPush ? "Last pushed " + fmtDate(c.lastPush.slice(0, 10), true) + ". Every backup is a commit, so the repository history keeps the older ones."
+          : "Nothing pushed yet." }),
+        el("div", { class: "actions" },
+          el("button", { type: "button", class: "btn", text: "Back up to GitHub", onclick: pushGitHub }),
+          el("button", { type: "button", class: "btn ghost", text: "Restore from GitHub", onclick: pullGitHub })),
+        el("div", { class: "actions" },
+          el("button", { type: "button", class: "btn ghost small", text: "Change", onclick: function () { ghEditing = true; route(); } }),
+          el("button", { type: "button", class: "btn danger small", text: "Disconnect", onclick: function () {
+            if (!confirm("Remove the GitHub token from this phone? Backups already in the repository stay there.")) return;
+            setGhToken(""); save(); route();
+          } })));
+    }
+    var repo = el("input", { type: "text", value: c ? c.repo : "", placeholder: "your-name/home-maintenance-data", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+    var path = el("input", { type: "text", value: c ? c.path : "backups/home-maintenance.json", autocapitalize: "off", spellcheck: "false" });
+    var token = el("input", { type: "password", autocomplete: "off", placeholder: ghToken() ? "Saved. Leave empty to keep it" : "github_pat_…" });
+    var connect = el("button", { type: "submit", class: "btn", text: "Connect" });
+    return el("div", { class: "card" },
+      el("p", { style: "margin-top:0" }, el("b", { text: "Back up into a private GitHub repository." }), " One tap saves everything to GitHub; Restore pulls it back, on this or a new phone."),
+      el("ol", { class: "ghsteps" },
+        el("li", {}, "On GitHub, create a new ", el("b", { text: "private" }), " repository, e.g. home-maintenance-data. Don't use the app's own repository: it is public."),
+        el("li", {}, "Settings › Developer settings › Personal access tokens › ", el("b", { text: "Fine-grained tokens" }), " › Generate new token."),
+        el("li", {}, "Repository access: ", el("b", { text: "Only select repositories" }), " › your data repository. Permissions › Contents: ", el("b", { text: "Read and write" }), ". Pick an expiry (up to a year)."),
+        el("li", {}, "Paste the token below. It is kept on this phone only and is never put in a backup.")),
+      form(function () {
+        var r = repo.value.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/, "").replace(/\/+$/, "");
+        var pth = path.value.trim().replace(/^\/+/, "") || "backups/home-maintenance.json";
+        var tok = token.value.trim() || ghToken();
+        if (!/^[\w.-]+\/[\w.-]+$/.test(r)) { toast("Repository as owner/name"); repo.focus(); return; }
+        if (!tok) { toast("Paste the token"); token.focus(); return; }
+        connect.disabled = true; connect.textContent = "Checking…";
+        ghConnect(r, pth, tok).then(function (info) {
+          var prev = ghCfg() || {};
+          db.settings.github = { repo: info.full_name || r, path: pth, branch: info.default_branch || "main",
+            lastPush: prev.repo === r && prev.path === pth ? prev.lastPush : null };
+          setGhToken(tok); ghEditing = false; save();
+          toast("Connected to " + db.settings.github.repo); route();
+        }).catch(function (e) {
+          alert("Couldn't connect. " + e.message);
+          connect.disabled = false; connect.textContent = "Connect";
+        });
+      },
+        field("Repository", repo),
+        field("File in the repository", path),
+        field("Token", token),
+        el("div", { class: "actions" },
+          ghEditing ? el("button", { type: "button", class: "btn ghost", text: "Cancel", onclick: function () { ghEditing = false; route(); } }) : null,
+          connect)));
   }
 
   function renderMore() {
@@ -1033,13 +1380,15 @@
       el("div", { class: "lab", text: "Backup" }),
       el("div", { class: "card" },
         el("p", { style: "margin-top:0" }, el("b", { text: "Your data is saved on this phone only." }),
-          " Back it up now and then, and before changing phones."),
+          " The backup file is plain JSON with everything in it. Keep it in Files, iCloud or Google Drive, or use GitHub below."),
         el("p", { class: age == null || age > 30 ? "" : "muted" }, hasData
           ? (lb ? "Last backup: " + fmtDate(lb.slice(0, 10), true) + (age > 30 ? " (over a month ago)" : "") : "Not backed up yet.") : "Nothing to back up yet."),
         el("div", { class: "actions" },
-          el("button", { type: "button", class: "btn", text: "Back up", disabled: !hasData, onclick: exportBackup }),
-          el("button", { type: "button", class: "btn ghost", text: "Restore…", onclick: function () { file.click(); } })),
+          el("button", { type: "button", class: "btn", text: "Save backup file", disabled: !hasData, onclick: exportBackup }),
+          el("button", { type: "button", class: "btn ghost", text: "Restore file…", onclick: function () { file.click(); } })),
         file, persisted),
+      el("div", { class: "lab", text: "GitHub backup" }),
+      githubCard(),
       el("div", { class: "lab", text: "Appearance" }),
       themeSeg(),
       el("div", { class: "lab", text: "Due soon means within" }),
@@ -1081,21 +1430,22 @@
   // ---------- example data ----------
   function loadExample() {
     var t = today(), d = HM.addDays, now = Date.now();
-    var house = { id: uid(), name: "House", notes: "" }, car = { id: uid(), name: "Car", notes: "" }, garden = { id: uid(), name: "Garden", notes: "" };
-    var boiler = { id: uid(), name: "Boiler", notes: "Gas combi, in the utility room" };
+    function obj(name, parent, notes) { return { id: uid(), name: name, parentId: parent ? parent.id : null, notes: notes || "" }; }
+    var house = obj("House"), kitchen = obj("Kitchen", house), utility = obj("Utility room", house);
+    var boiler = obj("Boiler", utility, "Gas combi"), car = obj("Car"), brakes = obj("Brakes", car), garden = obj("Garden");
     var odo = { id: uid(), name: "Odometer", unit: "km", kind: "counter", assetId: car.id, readings: [
       { id: uid(), date: d(t, -300), value: 41200, t: now }, { id: uid(), date: d(t, -180), value: 45900, t: now },
       { id: uid(), date: d(t, -60), value: 50300, t: now }, { id: uid(), date: d(t, -5), value: 52450, t: now }] };
-    var pads = { id: uid(), name: "Front brake pads", unit: "mm", kind: "measure", assetId: car.id, readings: [
+    var pads = { id: uid(), name: "Front brake pads", unit: "mm", kind: "measure", assetId: brakes.id, readings: [
       { id: uid(), date: d(t, -300), value: 9, t: now }, { id: uid(), date: d(t, -120), value: 6.5, t: now },
       { id: uid(), date: d(t, -5), value: 4.6, t: now }] };
     var plans = [
       { title: "Test smoke alarms", assetId: house.id, kind: "time", every: 1, unit: "months", basis: "schedule", nextDue: d(t, -2), anchor: d(t, -2), notes: "Press the test button on each alarm: hall, landing, kitchen." },
-      { title: "Top up water softener salt", assetId: house.id, kind: "time", every: 6, unit: "weeks", basis: "completion", nextDue: d(t, 9), notes: "" },
+      { title: "Top up water softener salt", assetId: utility.id, kind: "time", every: 6, unit: "weeks", basis: "completion", nextDue: d(t, 9), notes: "" },
       { title: "Service boiler", assetId: boiler.id, kind: "time", every: 1, unit: "years", basis: "completion", nextDue: d(t, 75), notes: "Book a Gas Safe engineer. Ask for the flue gas analysis printout." },
       { title: "Clean gutters", assetId: house.id, kind: "dates", dates: ["04-15", "10-15"], notes: "Check downpipes run clear afterwards." },
       { title: "Service car", assetId: car.id, kind: "meter", meterId: odo.id, every: 15000, basis: "completion", nextAt: 55000, capEvery: 12, capUnit: "months", nextDue: d(t, 140), notes: "Oil, oil filter, air filter, check brakes." },
-      { title: "Replace front brake pads", assetId: car.id, kind: "condition", meterId: pads.id, direction: "below", limit: 3, warn: 1, notes: "Measure the inner pad, it wears faster." },
+      { title: "Replace front brake pads", assetId: brakes.id, kind: "condition", meterId: pads.id, direction: "below", limit: 3, warn: 1, notes: "Measure the inner pad, it wears faster." },
       { title: "Sharpen mower blade", assetId: garden.id, kind: "dates", dates: ["03-20"], notes: "" }
     ].map(function (p) { p.id = uid(); if (p.kind === "dates") HM.initPlan(p, {}, t); return stamp(p); });
     var smoke = plans[0];
@@ -1104,10 +1454,10 @@
       assetId: house.id, done: false, fromPlanId: smoke.id, fromCompletionId: comp.id };
     comp.correctiveJobId = corr.id;
     var jobs = [corr,
-      { id: uid(), title: "Fix dripping kitchen tap", notes: "Probably the cartridge. 35 mm ceramic.", due: d(t, 12), priority: "normal", assetId: house.id, done: false },
+      { id: uid(), title: "Fix dripping kitchen tap", notes: "Probably the cartridge. 35 mm ceramic.", due: d(t, 12), priority: "normal", assetId: kitchen.id, done: false },
       { id: uid(), title: "Repaint garden fence", notes: "", due: null, priority: "normal", assetId: garden.id, done: false }
     ].map(stamp);
-    db.assets = db.assets.concat([house, car, garden, boiler].map(stamp));
+    db.assets = db.assets.concat([house, kitchen, utility, boiler, car, brakes, garden].map(stamp));
     db.meters = db.meters.concat([odo, pads].map(stamp));
     db.plans = db.plans.concat(plans);
     db.jobs = db.jobs.concat(jobs);
