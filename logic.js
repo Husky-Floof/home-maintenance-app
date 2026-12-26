@@ -257,8 +257,17 @@
     return plan;
   }
 
+  // Objects saved before the top-level tick box existed: one without a parent
+  // counts as top level if it has something inside it. Runs once per object.
+  function initTopLevel(assets) {
+    var hasKids = {};
+    assets.forEach(function (a) { if (a.parentId) hasKids[a.parentId] = true; });
+    assets.forEach(function (a) { if (a.topLevel == null) a.topLevel = !a.parentId && !!hasKids[a.id]; });
+    return assets;
+  }
+
   return {
-    skipPlan: skipPlan,
+    skipPlan: skipPlan, initTopLevel: initTopLevel,
     today: today, addDays: addDays, addMonths: addMonths, addInterval: addInterval, daysBetween: daysBetween,
     nextOccurrence: nextOccurrence, nextYearlyDate: nextYearlyDate,
     sortedReadings: sortedReadings, latest: latest, rate: rate,
