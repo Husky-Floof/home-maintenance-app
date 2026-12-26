@@ -12,7 +12,7 @@ Open the site once with signal, then install it:
 - **Android:** Chrome menu › Install app
 
 Install it rather than bookmarking it. iOS can clear a plain browser tab's
-data after a few weeks without use. Back up from **More › Back up** now and
+data after a few weeks without use. Back up from **More › Backup Local** now and
 then, and before changing phones.
 
 ## What it does
@@ -75,7 +75,7 @@ and aren't touched by backup, restore or *Erase all data*.
 
 ## Backup
 
-- **File:** More › Save backup file writes one JSON file with everything except
+- **Backup Local:** More › Backup Local writes one JSON file with everything except
   app notes.
   On a phone it opens the share sheet (Files, iCloud, Drive, mail). Restore file
   loads it back.
