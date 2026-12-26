@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "2"; // keep in step with SHELL_VERSION in sw.js
+  var APP_VERSION = "3"; // keep in step with SHELL_VERSION in sw.js
   var KEY = "hm:data";
   var view = document.getElementById("view");
   var HM = window.HM;
@@ -480,6 +480,144 @@
   var fab = el("button", { type: "button", class: "fab", text: "+ Add", hidden: true });
   document.body.appendChild(fab);
   function setFab(fn) { fab.hidden = !fn; fab.onclick = fn || null; }
+
+  // ---------- app notes ----------
+  // Quick notes about the app itself (fixes, changes, ideas), taken on any
+  // screen and copied from More to hand over. Not the notes on jobs and objects.
+  // Kept under their own key, so backup, restore and erase never touch them.
+  var NOTES_KEY = "hm:notes";
+  var NOTE_KINDS = { fix: "Fix", change: "Change", idea: "Idea" };
+  function appNotes() {
+    try { var l = JSON.parse(localStorage.getItem(NOTES_KEY)); return Array.isArray(l) ? l : []; } catch (e) { return []; }
+  }
+  function saveAppNotes(list) {
+    try { localStorage.setItem(NOTES_KEY, JSON.stringify(list)); }
+    catch (e) { toast("Couldn't save on this phone: " + e.message); return false; }
+    askPersist(); updateNoteCount();
+    return true;
+  }
+
+  // A readable name for the current screen.
+  function pageName() {
+    var parts = curHash().replace(/^#\/?/, "").split("?")[0].split("/");
+    var top = parts[0], KIND = { job: "Job", plan: "Planned activity", asset: "Object", meter: "Meter" };
+    function named(kind, id) { var x = byId(kind + "s", id); return KIND[kind] + (x ? " › " + (x.title || x.name) : ""); }
+    if (top === "") return "Today";
+    if (top === "jobs") return "Jobs" + (parts[1] === "done" ? " › Done" : "");
+    if (top === "plans") return "Planned";
+    if (top === "assets") return "Objects";
+    if (top === "more") return "More";
+    if (top === "new" && KIND[parts[1]]) return "New " + KIND[parts[1]].toLowerCase();
+    if (top === "edit" && KIND[parts[1]]) return "Edit " + named(parts[1], parts[2]);
+    return KIND[top] ? named(top, parts[1]) : "Not found";
+  }
+
+  // Headings and form fields on the current screen, and the last one in the upper part of the view.
+  function pageSections() {
+    var seen = {}, list = [], here = "";
+    view.querySelectorAll(".lab, label.f").forEach(function (h) {
+      if (!h.offsetParent) return; // hidden form fields
+      var text = Array.prototype.filter.call(h.childNodes, function (n) { return n.nodeType === 3 || (n.tagName === "SPAN" && n.className !== "count"); })
+        .map(function (n) { return n.textContent; }).join(" ").replace(/\s+/g, " ").trim();
+      if (!text || text.length > 80) return;
+      if (!seen[text]) { seen[text] = true; list.push(text); }
+      if (h.getBoundingClientRect().top < window.innerHeight * 0.45) here = text;
+    });
+    return { list: list, here: here };
+  }
+
+  function openNote() {
+    if (document.querySelector(".sheet")) return;
+    var where = pageName(), at = curHash(), secs = pageSections(), kind = "fix", count = appNotes().length;
+    var onForm = /^#\/(new|edit)\//.test(at); // leaving a form would lose what's typed in it
+    var sec = el("select", { value: secs.here }, el("option", { value: "", text: "Whole page" }),
+      secs.list.map(function (t) { return el("option", { value: t, text: t }); }));
+    var text = el("textarea", { rows: 4, placeholder: "What should be fixed, changed or added?" });
+    var kinds = el("div", { class: "chips", role: "group", "aria-label": "Kind of note" }, Object.keys(NOTE_KINDS).map(function (k) {
+      return el("button", { type: "button", class: "chip" + (k === kind ? " on" : ""), "aria-pressed": String(k === kind), "data-k": k,
+        text: NOTE_KINDS[k], onclick: function () {
+          kind = k;
+          kinds.querySelectorAll("button").forEach(function (b) {
+            var on = b.dataset.k === k; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
+          });
+        } });
+    }));
+    sheet("Note about the app", function (box, close) {
+      box.classList.add("top");
+      add(box, [
+        el("div", { class: "muted" }, "On ", el("b", { text: where }),
+          count && !onForm && at !== "#/more" ? [" · ", el("a", { href: "#/more", text: "All notes (" + count + ")" })] : null),
+        form(function () {
+          var t = text.value.trim();
+          if (!t) { toast("Write the note first"); text.focus(); return; }
+          var list = appNotes();
+          list.push({ id: uid(), at: new Date().toISOString(), kind: kind, page: where, section: sec.value, route: at, text: t });
+          if (!saveAppNotes(list)) return; // keep the sheet open, so the text isn't lost
+          close(); toast("Note saved · " + list.length + " in More");
+          if (at === "#/more") route();
+        },
+          field("Section", sec), kinds, field("Note", text),
+          el("div", { class: "actions" },
+            el("button", { type: "button", class: "btn ghost", text: "Cancel", onclick: close }),
+            el("button", { type: "submit", class: "btn", text: "Save note" })))
+      ]);
+    });
+    text.focus();
+  }
+
+  var noteCount = el("b", { class: "notecount", hidden: true });
+  document.body.appendChild(el("button", { type: "button", class: "notebtn", "aria-label": "Add a note about the app", onclick: openNote },
+    el("span", { "aria-hidden": "true", text: "✎" }), "Note", noteCount));
+  function updateNoteCount() { var n = appNotes().length; noteCount.hidden = !n; noteCount.textContent = String(n); }
+  updateNoteCount();
+
+  // Plain text for handing the notes over.
+  function notesText(list) {
+    return "Home Maintenance app notes (" + list.length + ") · app v" + APP_VERSION + "\n\n" + list.map(function (n, i) {
+      return (i + 1) + ". [" + (NOTE_KINDS[n.kind] || "Note") + "] " + n.page + (n.section ? " › " + n.section : "") +
+        "  (" + n.route + ", " + new Date(n.at).toLocaleString() + ")\n   " + n.text.replace(/\n/g, "\n   ");
+    }).join("\n\n") + "\n";
+  }
+  function copyText(t) {
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(t);
+    return new Promise(function (ok, fail) {
+      var ta = el("textarea", { style: "position:fixed;opacity:0", value: t });
+      document.body.appendChild(ta); ta.select();
+      try { if (document.execCommand("copy")) ok(); else fail(new Error("copy")); } catch (e) { fail(e); }
+      ta.remove();
+    });
+  }
+
+  // The "App notes" card on the More screen.
+  function appNotesCard() {
+    var list = appNotes();
+    if (!list.length) return el("div", { class: "card" },
+      el("p", { style: "margin:0", text: "Tap ✎ Note on any screen to jot down a fix, change or idea for the app. They collect here, ready to copy and hand over." }));
+    return el("div", { class: "card" },
+      el("div", { class: "list" }, list.map(function (n) {
+        return el("div", { class: "row appnote" },
+          el("div", {},
+            el("span", { class: "pill " + (n.kind === "fix" ? "soon" : n.kind === "idea" ? "ok" : "unknown"), text: NOTE_KINDS[n.kind] || "Note" }),
+            el("span", { class: "muted", text: n.page + (n.section ? " › " + n.section : "") }),
+            el("div", { class: "notes", text: n.text })),
+          el("button", { type: "button", class: "chip", "aria-label": "Delete this note", text: "✕", onclick: function () {
+            if (!confirm("Delete this note?")) return;
+            if (saveAppNotes(appNotes().filter(function (x) { return x.id !== n.id; }))) route();
+          } }));
+      })),
+      el("div", { class: "actions" },
+        el("button", { type: "button", class: "btn", text: "Copy all", onclick: function () {
+          copyText(notesText(appNotes())).then(function () { toast("Notes copied. Paste them to Claude."); },
+            function () { toast("Couldn't copy. Try Share."); });
+        } }),
+        navigator.share ? el("button", { type: "button", class: "btn ghost", text: "Share", onclick: function () {
+          navigator.share({ title: "Home Maintenance app notes", text: notesText(appNotes()) }).catch(function () {});
+        } }) : null,
+        el("button", { type: "button", class: "btn danger", text: "Delete all", onclick: function () {
+          if (confirm("Delete all " + appNotes().length + " app notes? Copy them first if you haven't handed them over.") && saveAppNotes([])) route();
+        } })),
+      el("p", { class: "muted", style: "margin-bottom:0", text: "Saved on this phone only and not part of backups." }));
+  }
 
   // ---------- rows ----------
   function planRow(p, showAsset) {
@@ -1377,10 +1515,12 @@
       persisted.textContent = ok ? "This phone has been asked to keep the data permanently." : standalone ? "" : "Install the app so the browser keeps your data.";
     });
     mount(header("More"),
+      el("div", { class: "lab" }, "App notes", appNotes().length ? el("span", { class: "count", text: String(appNotes().length) }) : null),
+      appNotesCard(),
       el("div", { class: "lab", text: "Backup" }),
       el("div", { class: "card" },
         el("p", { style: "margin-top:0" }, el("b", { text: "Your data is saved on this phone only." }),
-          " The backup file is plain JSON with everything in it. Keep it in Files, iCloud or Google Drive, or use GitHub below."),
+          " The backup file is plain JSON with everything except app notes. Keep it in Files, iCloud or Google Drive, or use GitHub below."),
         el("p", { class: age == null || age > 30 ? "" : "muted" }, hasData
           ? (lb ? "Last backup: " + fmtDate(lb.slice(0, 10), true) + (age > 30 ? " (over a month ago)" : "") : "Not backed up yet.") : "Nothing to back up yet."),
         el("div", { class: "actions" },
@@ -1501,7 +1641,7 @@
     route();
   });
   // Data changed in another tab: reload it.
-  window.addEventListener("storage", function (e) { if (e.key === KEY) { db = load(); route(); } });
+  window.addEventListener("storage", function (e) { if (e.key === KEY) { db = load(); route(); } else if (e.key === NOTES_KEY) updateNoteCount(); });
   // Coming back to the app on a new day: refresh what's due.
   var shownDay = today();
   document.addEventListener("visibilitychange", function () {

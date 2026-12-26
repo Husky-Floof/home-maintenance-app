@@ -23,7 +23,7 @@ then, and before changing phones.
 | **Jobs** | One-off jobs, with an optional complete-by date and priority. Open and done |
 | **Planned** | Repeating maintenance, grouped by asset, with full history |
 | **Objects** | The object tree (House › Kitchen › Dishwasher, Car › Brakes) and meters with readings |
-| **More** | Backup and restore (file or private GitHub repo), theme, due-soon window, example data |
+| **More** | App notes, backup and restore (file or private GitHub repo), theme, due-soon window, example data |
 
 ### Object tree
 
@@ -62,9 +62,18 @@ observations. Tick *Create a corrective job* to raise a one-off job from what yo
 found. It links back to the plan and the completion it came from. Jobs can get
 follow-up jobs the same way.
 
+### App notes
+
+The ✎ Note button on every screen saves a quick fix, change or idea about the app
+itself, with the page and section it was written on. **More › App notes** lists
+them, with **Copy all** to paste the list into a Claude session, and **Delete all**
+once they're handed over. They stay on that phone (localStorage, key `hm:notes`)
+and aren't touched by backup, restore or *Erase all data*.
+
 ## Backup
 
-- **File:** More › Save backup file writes one JSON file with everything in it.
+- **File:** More › Save backup file writes one JSON file with everything except
+  app notes.
   On a phone it opens the share sheet (Files, iCloud, Drive, mail). Restore file
   loads it back.
 - **GitHub:** More › GitHub backup saves the same JSON into a **private**
