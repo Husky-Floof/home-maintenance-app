@@ -154,4 +154,11 @@ t("condition: postponed until a recheck date", function () {
   assert.throws(function () { HM.skipPlan(p, { date: "2026-01-02" }); });
 });
 
+t("older objects: top level only if something is inside", function () {
+  var list = [{ id: "house" }, { id: "kitchen", parentId: "house" }, { id: "drill", parentId: null },
+    { id: "car", topLevel: false }, { id: "brakes", parentId: "car" }, { id: "garden", topLevel: true }];
+  HM.initTopLevel(list);
+  assert.deepStrictEqual(list.map(function (a) { return a.topLevel; }), [true, false, false, false, false, true]);
+});
+
 console.log("\n" + n + " passed");

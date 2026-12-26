@@ -27,8 +27,11 @@ then, and before changing phones.
 
 ### Object tree
 
-Every object can sit inside another one (*Part of*), like a technical object
-structure. Jobs, plans and meters attach to any level. An object's page rolls up
+Every object can sit inside another one (its *Parent*), like a technical object
+structure. Things that don't belong inside anything, like House or Car, are
+ticked as *top-level objects*. An object with neither shows a warning icon until
+you choose a parent. Branches expand and collapse, and the phone remembers which
+are open. Objects are chosen from a collapsible tree with search. Jobs, plans and meters attach to any level. An object's page rolls up
 everything inside it, with due counts per branch, and shows a breadcrumb back up
 the tree. Deleting an object moves its contents up one level.
 

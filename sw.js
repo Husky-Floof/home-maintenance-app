@@ -2,7 +2,7 @@
    served from the phone, so the app opens without signal. Your data is not
    here; it lives in the browser's local storage. Bump SHELL_VERSION (and
    APP_VERSION in app.js) whenever an app file changes. */
-var SHELL_VERSION = "shell-v3";
+var SHELL_VERSION = "shell-v4";
 var SHELL = [
   "./", "index.html", "app.css", "app.js", "logic.js", "manifest.webmanifest",
   "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png"

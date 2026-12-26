@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  var APP_VERSION = "3"; // keep in step with SHELL_VERSION in sw.js
+  var APP_VERSION = "4"; // keep in step with SHELL_VERSION in sw.js
   var KEY = "hm:data";
   var view = document.getElementById("view");
   var HM = window.HM;
@@ -21,6 +21,7 @@
     if (!d || typeof d !== "object") return b;
     Object.keys(b).forEach(function (k) { if (d[k] == null) d[k] = b[k]; });
     d.settings = Object.assign(b.settings, d.settings || {});
+    HM.initTopLevel(d.assets);
     // Object tree: drop parents that no longer exist, and break any loop.
     var ids = {};
     d.assets.forEach(function (a) { ids[a.id] = a; });
@@ -146,17 +147,38 @@
     (function walk(x) { out[x] = true; childrenOf(x).forEach(function (c) { if (!out[c.id]) walk(c.id); }); })(id);
     return out;
   }
-  // The whole tree in display order, optionally leaving out one branch (an object can't sit inside itself).
-  function treeList(excludeId) {
-    var out = [], skip = subtree(excludeId);
+  // No parent chosen, and not ticked as a top-level object either.
+  function needsParent(a) { return !a.parentId && !a.topLevel; }
+  // The tree in display order. isOpen(id) says whether to go into a branch; skip is an id set to leave out.
+  function treeRows(isOpen, skip) {
+    var out = [];
     (function walk(pid, depth) {
       childrenOf(pid).forEach(function (a) {
-        if (skip[a.id]) return;
-        out.push({ asset: a, depth: depth });
-        walk(a.id, depth + 1);
+        if (skip && skip[a.id]) return;
+        var kids = childrenOf(a.id).filter(function (k) { return !(skip && skip[k.id]); }).length;
+        var open = !!kids && isOpen(a.id);
+        out.push({ asset: a, depth: depth, kids: kids, open: open });
+        if (open) walk(a.id, depth + 1);
       });
     })(null, 0);
     return out;
+  }
+  // Which branches are open on the Objects page: remembered on this phone, not part of backups.
+  var TREE_KEY = "hm:treeOpen";
+  var treeOpen = (function () {
+    try { return JSON.parse(localStorage.getItem(TREE_KEY)) || {}; } catch (e) { return {}; }
+  })();
+  function saveTreeOpen() { try { localStorage.setItem(TREE_KEY, JSON.stringify(treeOpen)); } catch (e) { /* view state only */ } }
+  // Arrow that opens and closes a branch, or a spacer when there is nothing inside.
+  function twisty(n, onToggle) {
+    if (!n.kids) return el("span", { class: "twisty" });
+    return el("button", { type: "button", class: "twisty" + (n.open ? " open" : ""), "aria-expanded": String(n.open),
+      "aria-label": "Contents of " + n.asset.name, "data-id": n.asset.id, onclick: function () { onToggle(n.asset.id); } });
+  }
+  function indent(depth) { return depth ? "padding-left:" + Math.min(depth, 8) * 16 + "px" : null; }
+  // After a redraw, put focus back on the arrow that was tapped.
+  function focusTwisty(box, id) {
+    box.querySelectorAll("button.twisty").forEach(function (b) { if (b.dataset.id === id) b.focus({ preventScroll: true }); });
   }
   // Counts for an object and everything inside it.
   function rollup(id) {
@@ -224,12 +246,13 @@
   function goBack(fallback) { if (stack.length > 1) history.back(); else go(fallback || "#/", true); }
 
   // ---------- sheets ----------
-  function sheet(title, build) {
+  function sheet(title, build, onClose) {
     var shade = el("div", { class: "shade", onclick: close });
     var box = el("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": title }, el("h2", { text: title }));
     function close() {
       box.remove(); shade.remove();
       window.removeEventListener("hashchange", close); document.removeEventListener("keydown", esc);
+      if (onClose) onClose();
     }
     function esc(e) { if (e.key === "Escape") close(); }
     build(box, close);
@@ -870,20 +893,47 @@
     });
     return out;
   }
-  function objectRow(a, depth) {
+  function warnIcon() {
+    var i = el("span", { class: "warnicon", "aria-hidden": "true" });
+    i.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 3 22.5 21h-21z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M12 10v5M12 17.4v.6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
+    return i;
+  }
+  // node: a treeRows entry on the Objects page, with onToggle; left out for a plain list.
+  function objectRow(a, node, onToggle) {
     var c = rollup(a.id), kids = childrenOf(a.id).length;
     var sub = [kids ? kids + " inside" : null, c.plans + " planned", c.jobs + " open jobs"].filter(Boolean).join(" · ");
-    return el("div", { class: "row", style: depth ? "padding-left:" + (depth * 18) + "px" : null },
-      el("a", { href: "#/asset/" + a.id }, el("b", {}, depth ? el("span", { class: "tw", text: "└ " }) : null, a.name),
-        el("span", { class: "muted", text: sub })),
+    return el("div", { class: "row", style: node ? indent(node.depth) : null },
+      node ? twisty(node, onToggle) : null,
+      el("a", { href: "#/asset/" + a.id }, el("b", { text: a.name }), el("span", { class: "muted", text: sub })),
       c.overdue ? el("span", { class: "pill overdue", text: c.overdue + " overdue" })
-        : c.soon ? el("span", { class: "pill soon", text: c.soon + " due" }) : null);
+        : c.soon ? el("span", { class: "pill soon", text: c.soon + " due" }) : null,
+      needsParent(a) ? el("a", { class: "noparent", href: "#/edit/asset/" + a.id, title: "No parent selected",
+        "aria-label": "No parent selected for " + a.name + ". Choose one" }, warnIcon()) : null);
+  }
+  function objectTree() {
+    var box = el("div", { class: "tree" });
+    var parents = {};
+    db.assets.forEach(function (a) { if (a.parentId) parents[a.parentId] = true; });
+    function setAll(open) { treeOpen = open ? Object.assign({}, parents) : {}; saveTreeOpen(); draw(); }
+    function toggle(id) {
+      if (treeOpen[id]) delete treeOpen[id]; else treeOpen[id] = true;
+      saveTreeOpen(); draw(); focusTwisty(box, id);
+    }
+    function draw() {
+      box.textContent = "";
+      add(box, treeRows(function (id) { return !!treeOpen[id]; }).map(function (n) { return objectRow(n.asset, n, toggle); }));
+    }
+    draw();
+    return [
+      Object.keys(parents).length ? el("div", { class: "treetools" },
+        el("button", { type: "button", class: "btn small ghost", text: "Expand all", onclick: function () { setAll(true); } }),
+        el("button", { type: "button", class: "btn small ghost", text: "Collapse all", onclick: function () { setAll(false); } })) : null,
+      box];
   }
   function renderAssets() {
     setFab(function () { addMenu([ADD.asset, ADD.meter, ADD.reading]); });
-    var rows = treeList().map(function (n) { return objectRow(n.asset, n.depth); });
     mount(header("Objects"),
-      section("Objects", rows, rows.length) ||
+      db.assets.length ? section("Objects", objectTree(), db.assets.length) :
         empty("No objects yet", "Build your home as a tree, like House › Kitchen › Dishwasher or Car › Brakes. Jobs, plans and meters attach at any level, and each object shows everything inside it.",
           el("a", { class: "btn", href: "#/new/asset", text: "Add an object" })),
       section("Meters", db.meters.map(meterRow), db.meters.length) ||
@@ -920,8 +970,9 @@
     mount(header("", a.parentId ? "#/asset/" + a.parentId : "#/assets"),
       crumbs(a.id, false),
       el("h2", { text: a.name }),
+      needsParent(a) ? el("a", { class: "noparent text", href: "#/edit/asset/" + a.id }, "No parent selected", warnIcon()) : null,
       a.notes ? el("div", { class: "notes muted", text: a.notes }) : null,
-      section("Inside " + a.name, kids.map(function (k) { return objectRow(k, 0); }), kids.length),
+      section("Inside " + a.name, kids.map(function (k) { return objectRow(k); }), kids.length),
       section("Meters", meters.map(meterRow)),
       // items on objects further down show which object they belong to
       section("Planned", plans.map(function (x) { return planRow(x.item, x.item.assetId !== a.id); }), plans.length),
@@ -960,28 +1011,91 @@
   }
 
   // ---------- forms ----------
-  // Object dropdown, indented as a tree. opts: label, none, exclude (id whose branch is left out), noNew.
+  function fold(t) { return t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""); }
+  // Panel for choosing an object: a collapsible tree with search on top.
+  // opts: title, none (text of the empty choice), skip (id set left out), onNew(typed text), onPick(id or null), onClose.
+  function pickObjectSheet(selected, opts) {
+    // An extra history entry with the same address, so the phone's Back closes
+    // the panel instead of leaving a half-filled form.
+    history.pushState({ picker: true }, "");
+    sheet(opts.title, function (box, close) {
+      box.classList.add("picker");
+      window.addEventListener("popstate", close);
+      opts.off = function () { window.removeEventListener("popstate", close); };
+      var open = {};
+      ancestors(selected).forEach(function (a) { open[a.id] = true; });
+      var search = el("input", { type: "text", placeholder: "Search objects", "aria-label": "Search objects",
+        autocomplete: "off", enterkeyhint: "search", oninput: draw });
+      var list = el("div", { class: "picklist" });
+      function choose(id) { close(); opts.onPick(id); }
+      function choice(id, name, sub) {
+        var on = (selected || null) === id;
+        return el("button", { type: "button", class: "pick" + (on ? " on" : ""), "aria-current": on ? "true" : null, onclick: function () { choose(id); } },
+          el("b", { text: name }), sub ? el("span", { class: "muted", text: sub }) : null);
+      }
+      function toggle(id) { open[id] = !open[id]; draw(); focusTwisty(list, id); }
+      function draw() {
+        var typed = search.value.trim(), q = fold(typed);
+        list.textContent = "";
+        if (!q) add(list, el("div", { class: "row" }, choice(null, opts.none)));
+        var rows = treeRows(function (id) { return q ? true : !!open[id]; }, opts.skip);
+        if (q) rows = rows.filter(function (n) { return fold(n.asset.name).indexOf(q) >= 0; });
+        add(list, rows.map(function (n) {
+          var a = n.asset;
+          if (q) return el("div", { class: "row" }, choice(a.id, a.name, a.parentId ? assetPath(a.parentId) : null));
+          return el("div", { class: "row", style: indent(n.depth) }, twisty(n, toggle), choice(a.id, a.name, n.kids ? n.kids + " inside" : null));
+        }));
+        if (!rows.length) add(list, el("p", { class: "muted", text: q ? "No object matches “" + typed + "”." : "No other objects yet." }));
+        if (opts.onNew) add(list, el("button", { type: "button", class: "btn ghost wide", style: "margin-top:12px",
+          text: typed ? "+ New object “" + typed + "”" : "+ New object…", onclick: function () { close(); opts.onNew(typed); } }));
+      }
+      draw();
+      add(box, [search, list, el("button", { type: "button", class: "btn ghost", text: "Cancel", onclick: close })]);
+      box.tabIndex = -1;
+      setTimeout(function () {
+        box.focus({ preventScroll: true });
+        var on = list.querySelector(".pick.on"); if (on) on.scrollIntoView({ block: "center" });
+      }, 0);
+    }, function () {
+      opts.off();
+      if (history.state && history.state.picker) history.back();
+      opts.onClose();
+    });
+  }
+
+  // Object field that opens the panel above. opts: label, none, exclude (id whose branch is left out), noNew.
   function assetPicker(selected, opts) {
     opts = opts || {};
-    var tree = treeList(opts.exclude);
-    var sel = el("select", {},
-      el("option", { value: "", text: opts.none || "None" }),
-      tree.map(function (n) {
-        return el("option", { value: n.asset.id, text: new Array(n.depth + 1).join("\u00a0\u00a0\u00a0") + (n.depth ? "└ " : "") + n.asset.name });
-      }),
-      opts.noNew ? null : el("option", { value: "__new", text: "+ New object…" }));
-    sel.value = tree.some(function (n) { return n.asset.id === selected; }) ? selected : "";
-    var name = el("input", { type: "text", placeholder: "New object name, e.g. Kitchen", maxlength: 60 });
-    var under = el("select", {}, el("option", { value: "", text: "Top level" }),
-      tree.map(function (n) { return el("option", { value: n.asset.id, text: "Inside " + assetPath(n.asset.id) }); }));
-    var extra = el("div", { class: "inline", style: "margin-top:6px", hidden: true }, name, under);
-    sel.addEventListener("change", function () { extra.hidden = sel.value !== "__new"; if (!extra.hidden) name.focus(); });
+    var label = opts.label || "Object", none = opts.none || "None";
+    var cur = byId("assets", selected) ? selected : null, adding = false;
+    var btn = el("button", { type: "button", class: "pickbtn", "aria-haspopup": "dialog", onclick: function () {
+      pickObjectSheet(adding ? null : cur, {
+        title: "Choose " + label.toLowerCase(), none: none, skip: subtree(opts.exclude),
+        onPick: function (id) { cur = id; adding = false; show(); },
+        onNew: opts.noNew ? null : function (typed) { adding = true; if (typed) name.value = typed; show(); name.focus(); },
+        onClose: function () { btn.focus({ preventScroll: true }); }
+      });
+    } });
+    var name, under, extra = null;
+    if (!opts.noNew) {
+      name = el("input", { type: "text", placeholder: "e.g. Kitchen", maxlength: 60 });
+      under = assetPicker(null, { label: "Parent", none: "No parent yet", noNew: true });
+      extra = el("div", { class: "box", style: "margin-top:6px" }, field("New object name", name), under.node);
+    }
+    function show() {
+      btn.textContent = "";
+      var a = !adding && byId("assets", cur);
+      add(btn, el("b", { text: adding ? "New object" : a ? a.name : none }));
+      if (a && a.parentId) add(btn, el("span", { class: "muted", text: assetPath(a.parentId) }));
+      if (extra) extra.hidden = !adding;
+    }
+    show();
     return {
-      node: field(opts.label || "Object", el("div", {}, sel, extra)),
+      node: el("div", {}, field(label, btn), extra),
       value: function () {
-        if (sel.value !== "__new") return sel.value || null;
+        if (!adding) return cur;
         var n = name.value.trim(); if (!n) return null;
-        var a = stamp({ id: uid(), name: n, notes: "", parentId: under.value || null }); db.assets.push(a); return a.id;
+        var a = stamp({ id: uid(), name: n, notes: "", parentId: under.value(), topLevel: false }); db.assets.push(a); return a.id;
       }
     };
   }
@@ -1291,22 +1405,29 @@
     var isNew = !a;
     a = a || { parentId: (q && q.parent) || null };
     var name = el("input", { type: "text", value: a.name || "", maxlength: 60, placeholder: "e.g. Kitchen, Boiler, Front brakes" });
-    var parent = assetPicker(a.parentId, { label: "Part of", none: "Nothing (top level)", exclude: a.id, noNew: true });
+    var parent = assetPicker(a.parentId, { label: "Parent", none: "No parent yet", exclude: a.id, noNew: true });
+    var top = el("input", { type: "checkbox", checked: !!a.topLevel, onchange: function () { parentBox.hidden = top.checked; } });
+    var parentBox = el("div", { hidden: !!a.topLevel }, parent.node,
+      el("div", { class: "hint", text: "The object this sits in or belongs to, e.g. Kitchen for a dishwasher. Not in the list? Leave it empty and choose it later; a warning icon will remind you." }));
     var notes = el("textarea", { rows: 4, value: a.notes || "", placeholder: "Model, serial number, where it is, warranty…" });
     mount(header("", isNew ? (a.parentId ? "#/asset/" + a.parentId : "#/assets") : "#/asset/" + a.id),
       el("h2", { text: isNew ? "New object" : "Edit object" }),
       form(function () {
         if (!name.value.trim()) { toast("Give the object a name"); name.focus(); return; }
-        a.name = name.value.trim(); a.notes = notes.value.trim(); a.parentId = parent.value();
+        a.name = name.value.trim(); a.notes = notes.value.trim(); a.topLevel = top.checked; a.parentId = top.checked ? null : parent.value();
         if (isNew) { a.id = uid(); db.assets.push(a); }
         stamp(a); save(); toast("Saved"); go("#/asset/" + a.id, true);
       },
         field("Name", name),
-        el("div", {}, parent.node, el("div", { class: "hint", text: "Pick the object this sits in or belongs to, e.g. Dishwasher is part of Kitchen." })),
+        el("div", {}, el("label", { class: "check" }, top, "This is a top-level object"),
+          el("div", { class: "hint", text: "For things that don't belong inside anything else, e.g. House or Car." })),
+        parentBox,
         field("Details", notes),
         formActions(null, isNew ? null : function () {
-          var up = a.parentId || null, where = up ? assetName(up) : "the top level";
-          if (!confirm("Delete " + a.name + "? Everything inside it (objects, jobs, plans, meters) moves up to " + where + ".")) return;
+          var up = a.parentId || null;
+          if (!confirm("Delete " + a.name + "? " + (up
+            ? "Everything inside it (objects, jobs, plans, meters) moves up to " + assetName(up) + "."
+            : "Objects inside it are kept but will need a new parent. Its jobs, plans and meters are kept without an object."))) return;
           db.assets.forEach(function (x) { if (x.parentId === a.id) { x.parentId = up; stamp(x); } });
           ["jobs", "plans", "meters"].forEach(function (k) { db[k].forEach(function (x) { if (x.assetId === a.id) x.assetId = up; }); });
           remove("assets", a.id); save(); toast("Deleted"); go(up ? "#/asset/" + up : "#/assets", true);
@@ -1570,7 +1691,7 @@
   // ---------- example data ----------
   function loadExample() {
     var t = today(), d = HM.addDays, now = Date.now();
-    function obj(name, parent, notes) { return { id: uid(), name: name, parentId: parent ? parent.id : null, notes: notes || "" }; }
+    function obj(name, parent, notes) { return { id: uid(), name: name, parentId: parent ? parent.id : null, topLevel: !parent, notes: notes || "" }; }
     var house = obj("House"), kitchen = obj("Kitchen", house), utility = obj("Utility room", house);
     var boiler = obj("Boiler", utility, "Gas combi"), car = obj("Car"), brakes = obj("Brakes", car), garden = obj("Garden");
     var odo = { id: uid(), name: "Odometer", unit: "km", kind: "counter", assetId: car.id, readings: [
