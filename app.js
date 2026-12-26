@@ -2,11 +2,11 @@
    Plain JavaScript, no build step, same approach as Field Photo.
    Scheduling rules live in logic.js (window.HM) and are tested in tests/.
    All data is saved on this phone in localStorage under "hm:data";
-   More › Back up exports it as a JSON file. */
+   More › Backup Local exports it as a JSON file. */
 (function () {
   "use strict";
 
-  var APP_VERSION = "3"; // keep in step with SHELL_VERSION in sw.js
+  var APP_VERSION = "4"; // keep in step with SHELL_VERSION in sw.js
   var KEY = "hm:data";
   var view = document.getElementById("view");
   var HM = window.HM;
@@ -705,7 +705,7 @@
     }
     return el("div", { class: "card nudge" },
       el("span", {}, el("b", { text: lb ? "Last backup " + age + " days ago." : "Not backed up yet." }), " Your data is only on this phone."),
-      el("button", { type: "button", class: "btn small", text: ghReady() ? "Back up to GitHub" : "Back up",
+      el("button", { type: "button", class: "btn small", text: ghReady() ? "Back up to GitHub" : "Backup Local",
         onclick: function () { if (ghReady()) pushGitHub(); else exportBackup(); } }));
   }
 
@@ -1517,14 +1517,14 @@
     mount(header("More"),
       el("div", { class: "lab" }, "App notes", appNotes().length ? el("span", { class: "count", text: String(appNotes().length) }) : null),
       appNotesCard(),
-      el("div", { class: "lab", text: "Backup" }),
+      el("div", { class: "lab", text: "Backup Local" }),
       el("div", { class: "card" },
         el("p", { style: "margin-top:0" }, el("b", { text: "Your data is saved on this phone only." }),
           " The backup file is plain JSON with everything except app notes. Keep it in Files, iCloud or Google Drive, or use GitHub below."),
         el("p", { class: age == null || age > 30 ? "" : "muted" }, hasData
           ? (lb ? "Last backup: " + fmtDate(lb.slice(0, 10), true) + (age > 30 ? " (over a month ago)" : "") : "Not backed up yet.") : "Nothing to back up yet."),
         el("div", { class: "actions" },
-          el("button", { type: "button", class: "btn", text: "Save backup file", disabled: !hasData, onclick: exportBackup }),
+          el("button", { type: "button", class: "btn", text: "Backup Local", disabled: !hasData, onclick: exportBackup }),
           el("button", { type: "button", class: "btn ghost", text: "Restore file…", onclick: function () { file.click(); } })),
         file, persisted),
       el("div", { class: "lab", text: "GitHub backup" }),
